@@ -1,0 +1,39 @@
+---
+- name: Validar inventario y preparar Ubuntu
+  hosts: rke2_cluster
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  vars_files:
+    - ../versions.yml
+  roles:
+    - preflight
+
+- name: Instalar primer servidor RKE2
+  hosts: rke2_server
+  become: true
+  serial: 1
+  vars_files:
+    - ../versions.yml
+  roles:
+    - rke2
+
+- name: Incorporar workers RKE2
+  hosts: rke2_agent
+  become: true
+  vars_files:
+    - ../versions.yml
+  roles:
+    - rke2
+
+- name: Instalar plataforma Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../versions.yml
+  roles:
+    - bootstrap
+    - platform
+
+- import_playbook: seed-demo.yml
