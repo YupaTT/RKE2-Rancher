@@ -1,0 +1,298 @@
+---
+- name: Crear proyecto y entrega GitOps de demostración
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Esperar GitLab
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/-/readiness"
+        validate_certs: true
+        status_code: 200
+      register: gitlab_ready
+      retries: 40
+      delay: 15
+      until: gitlab_ready.status == 200
+
+    - name: Obtener pod Toolbox
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        namespace: gitlab
+        kind: Pod
+        label_selectors: [app=toolbox]
+      register: toolbox_pods
+
+    - name: Exigir Toolbox disponible
+      ansible.builtin.assert:
+        that: toolbox_pods.resources | length > 0
+
+    - name: Crear PAT determinista para automatización
+      kubernetes.core.k8s_exec:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        namespace: gitlab
+        pod: "{{ toolbox_pods.resources[0].metadata.name }}"
+        command: >-
+          gitlab-rails runner
+          "u=User.find_by_username('root');
+          t=u.personal_access_tokens.find_or_initialize_by(name:'ansible-bootstrap');
+          t.scopes=[:api];t.expires_at=365.days.from_now;
+          t.set_token('{{ gitlab_api_token }}');t.save!"
+      no_log: true
+
+    - name: Consultar grupo platform
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/api/v4/groups/platform"
+        headers: { PRIVATE-TOKEN: "{{ gitlab_api_token }}" }
+        validate_certs: true
+        status_code: [200, 404]
+      register: platform_group
+      no_log: true
+
+    - name: Crear grupo platform
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/api/v4/groups"
+        method: POST
+        headers: { PRIVATE-TOKEN: "{{ gitlab_api_token }}" }
+        body_format: json
+        body: { name: platform, path: platform, visibility: private }
+        validate_certs: true
+        status_code: 201
+      register: platform_group_created
+      when: platform_group.status == 404
+      no_log: true
+
+    - name: Fijar identificador del grupo
+      ansible.builtin.set_fact:
+        platform_group_id: "{{ (platform_group.json if platform_group.status == 200 else platform_group_created.json).id }}"
+
+    - name: Consultar proyecto demo
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/api/v4/projects/platform%2Fdemo-app"
+        headers: { PRIVATE-TOKEN: "{{ gitlab_api_token }}" }
+        validate_certs: true
+        status_code: [200, 404]
+      register: demo_project
+      no_log: true
+
+    - name: Crear proyecto demo
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/api/v4/projects"
+        method: POST
+        headers: { PRIVATE-TOKEN: "{{ gitlab_api_token }}" }
+        body_format: json
+        body:
+          name: demo-app
+          path: demo-app
+          namespace_id: "{{ platform_group_id }}"
+          visibility: private
+          default_branch: main
+        validate_certs: true
+        status_code: 201
+      register: demo_project_created
+      when: demo_project.status == 404
+      no_log: true
+
+    - name: Fijar proyecto demo
+      ansible.builtin.set_fact:
+        demo_project_data: "{{ demo_project.json if demo_project.status == 200 else demo_project_created.json }}"
+
+    - name: Consultar proyecto Harbor library
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.harbor }}/api/v2.0/projects?name=library"
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        validate_certs: true
+        status_code: 200
+      register: harbor_project
+      no_log: true
+
+    - name: Crear proyecto Harbor library
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.harbor }}/api/v2.0/projects"
+        method: POST
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        body_format: json
+        body: { project_name: library, public: false }
+        validate_certs: true
+        status_code: 201
+      when: harbor_project.json | length == 0
+      no_log: true
+
+    - name: Consultar robots Harbor
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.harbor }}/api/v2.0/projects/library/robots"
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        validate_certs: true
+        status_code: 200
+      register: harbor_robots
+      no_log: true
+
+    - name: Crear robot de CI Harbor
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.harbor }}/api/v2.0/robots"
+        method: POST
+        user: admin
+        password: "{{ harbor_admin_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          name: demo-ci
+          secret: "{{ harbor_robot_secret }}"
+          duration: -1
+          level: project
+          permissions:
+            - namespace: library
+              kind: project
+              access:
+                - { resource: repository, action: pull }
+                - { resource: repository, action: push }
+        validate_certs: true
+        status_code: 201
+      when: harbor_robots.json | selectattr('name', 'search', 'demo-ci$') | list | length == 0
+      no_log: true
+
+    - name: Construir Docker config del robot
+      ansible.builtin.set_fact:
+        harbor_docker_config: >-
+          {{ {'auths': {platform_hosts.harbor: {
+          'username': 'robot$library+demo-ci',
+          'password': harbor_robot_secret,
+          'auth': ('robot$library+demo-ci:' + harbor_robot_secret) | b64encode
+          }}} | to_json }}
+      no_log: true
+
+    - name: Consultar variables CI demo
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/api/v4/projects/{{ demo_project_data.id }}/variables/{{ item.key }}"
+        headers: { PRIVATE-TOKEN: "{{ gitlab_api_token }}" }
+        validate_certs: true
+        status_code: [200, 404]
+      loop:
+        - { key: HARBOR_HOST, value: "{{ platform_hosts.harbor }}" }
+        - { key: HARBOR_DOCKER_CONFIG, value: "{{ harbor_docker_config }}" }
+      register: ci_variables
+      no_log: true
+
+    - name: Crear variables CI faltantes
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/api/v4/projects/{{ demo_project_data.id }}/variables"
+        method: POST
+        headers: { PRIVATE-TOKEN: "{{ gitlab_api_token }}" }
+        body_format: json
+        body:
+          key: "{{ item.item.key }}"
+          value: "{{ item.item.value }}"
+          masked: false
+          protected: false
+        validate_certs: true
+        status_code: 201
+      loop: "{{ ci_variables.results }}"
+      when: item.status == 404
+      no_log: true
+
+    - name: Actualizar variables CI existentes
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.gitlab }}/api/v4/projects/{{ demo_project_data.id }}/variables/{{ item.item.key }}"
+        method: PUT
+        headers: { PRIVATE-TOKEN: "{{ gitlab_api_token }}" }
+        body_format: json
+        body: { value: "{{ item.item.value }}", masked: false, protected: false }
+        validate_certs: true
+        status_code: 200
+      loop: "{{ ci_variables.results }}"
+      when: item.status == 200
+      no_log: true
+
+    - name: Recrear copia temporal del demo
+      ansible.builtin.file:
+        path: "{{ kubeconfig_local_path | dirname }}/demo-repo"
+        state: absent
+
+    - name: Copiar proyecto demo
+      ansible.builtin.copy:
+        src: ../demo-app/
+        dest: "{{ kubeconfig_local_path | dirname }}/demo-repo/"
+        mode: preserve
+
+    - name: Renderizar hosts del demo
+      ansible.builtin.replace:
+        path: "{{ kubeconfig_local_path | dirname }}/demo-repo/k8s/deployment.yml"
+        regexp: "{{ item.pattern }}"
+        replace: "{{ item.value }}"
+      loop:
+        - { pattern: __HARBOR_HOST__, value: "{{ platform_hosts.harbor }}" }
+        - { pattern: __DEMO_HOST__, value: "{{ platform_hosts.demo }}" }
+
+    - name: Publicar repositorio demo
+      ansible.builtin.shell: |
+        set -eu
+        git init -b main
+        git config user.name ansible-bootstrap
+        git config user.email ansible@{{ base_domain }}
+        git add .
+        git diff --cached --quiet || git commit -m 'Bootstrap demo application'
+        git remote add origin "https://{{ platform_hosts.gitlab }}/platform/demo-app.git"
+        git -c http.extraHeader="Authorization: Bearer $GITLAB_API_TOKEN" push --force origin main
+      args:
+        chdir: "{{ kubeconfig_local_path | dirname }}/demo-repo"
+      environment:
+        GITLAB_API_TOKEN: "{{ gitlab_api_token }}"
+        GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z'
+        GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z'
+      no_log: true
+
+    - name: Crear pull secret Harbor del demo
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata: { name: harbor-demo-pull, namespace: demo-test }
+          type: kubernetes.io/dockerconfigjson
+          stringData: { .dockerconfigjson: "{{ harbor_docker_config }}" }
+      no_log: true
+
+    - name: Configurar credenciales del repositorio en Argo CD
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: demo-repository
+            namespace: argocd
+            labels: { argocd.argoproj.io/secret-type: repository }
+          stringData:
+            type: git
+            url: "https://{{ platform_hosts.gitlab }}/platform/demo-app.git"
+            username: oauth2
+            password: "{{ gitlab_api_token }}"
+      no_log: true
+
+    - name: Crear aplicación Argo CD demo
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        state: present
+        definition:
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata: { name: demo-app, namespace: argocd }
+          spec:
+            project: default
+            source:
+              repoURL: "https://{{ platform_hosts.gitlab }}/platform/demo-app.git"
+              targetRevision: main
+              path: k8s
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: demo-test
+            syncPolicy:
+              automated: { prune: true, selfHeal: true }
+              syncOptions: [CreateNamespace=false]

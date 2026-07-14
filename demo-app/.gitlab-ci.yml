@@ -1,0 +1,13 @@
+stages: [build]
+
+build:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:v1.23.2-debug
+    entrypoint: [""]
+  tags: [kubernetes-test]
+  script:
+    - mkdir -p /kaniko/.docker
+    - printf '%s' "$HARBOR_DOCKER_CONFIG" > /kaniko/.docker/config.json
+    - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/Dockerfile" --destination "$HARBOR_HOST/library/demo-app:$CI_COMMIT_SHORT_SHA" --destination "$HARBOR_HOST/library/demo-app:latest"
+
