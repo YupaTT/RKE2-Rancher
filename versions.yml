@@ -1,0 +1,19 @@
+---
+# Versiones fijadas en líneas compatibles con Kubernetes 1.35.
+rke2_version: v1.35.5+rke2r2
+kube_vip_version: v0.9.2
+openbao_image_version: 2.5.5
+helm_chart_versions:
+  metallb: 0.15.2
+  cert_manager: v1.18.2
+  nfs_csi: 4.11.0
+  cloudnative_pg: 0.26.0
+  argocd: 8.5.6
+  gitlab: 10.1.2
+  rancher: 2.14.3
+  harbor: 1.18.0
+  openbao: 0.28.4
+  kube_prometheus_stack: 77.0.1
+  loki: 6.36.1
+  alloy: 1.2.1
+  velero: 10.1.3

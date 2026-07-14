@@ -1,0 +1,20 @@
+---
+# Copiar a vault.yml, reemplazar valores y ejecutar: ansible-vault encrypt vault.yml
+rke2_token: CHANGE_ME
+tls_crt: |
+  CHANGE_ME
+tls_key: |
+  CHANGE_ME
+s3_access_key: CHANGE_ME
+s3_secret_key: CHANGE_ME
+gitlab_root_password: CHANGE_ME
+gitlab_api_token: CHANGE_ME
+gitlab_db_password: CHANGE_ME
+gitlab_redis_password: CHANGE_ME
+rancher_bootstrap_password: CHANGE_ME
+harbor_admin_password: CHANGE_ME
+harbor_robot_secret: CHANGE_ME
+harbor_db_password: CHANGE_ME
+harbor_redis_password: CHANGE_ME
+openbao_snapshot_token: CHANGE_ME
+grafana_admin_password: CHANGE_ME

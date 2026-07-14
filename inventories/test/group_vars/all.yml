@@ -1,0 +1,43 @@
+---
+environment_name: test
+base_domain: test.example.com
+admin_cidr: 192.0.2.0/24
+cluster_node_cidr: 192.0.2.0/24
+
+api_fqdn: api.test.example.com
+api_vip: 192.0.2.20
+metallb_pool: 192.0.2.30-192.0.2.39
+ingress_ip: 192.0.2.30
+pod_cidr: 10.42.0.0/16
+service_cidr: 10.43.0.0/16
+cluster_dns: 10.43.0.10
+
+nfs_server: 192.0.2.40
+nfs_export: /exports/kubernetes-test
+nfs_storage_class: nfs-rwx
+
+s3_endpoint: https://s3.test.example.com
+s3_region: us-east-1
+s3_buckets:
+  gitlab: k8s-test-gitlab
+  harbor: k8s-test-harbor
+  loki: k8s-test-loki
+  velero: k8s-test-velero
+  backups: k8s-test-backups
+
+platform_hosts:
+  rancher: rancher.test.example.com
+  argocd: argocd.test.example.com
+  gitlab: gitlab.test.example.com
+  harbor: harbor.test.example.com
+  openbao: openbao.test.example.com
+  grafana: grafana.test.example.com
+  demo: demo.test.example.com
+
+kubeconfig_local_path: "{{ playbook_dir }}/../.artifacts/kubeconfig"
+postgres_storage_size: 50Gi
+gitlab_gitaly_storage_size: 100Gi
+redis_storage_size: 10Gi
+openbao_storage_size: 20Gi
+monitoring_storage_size: 50Gi
+loki_storage_size: 50Gi
