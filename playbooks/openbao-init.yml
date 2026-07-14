@@ -1,0 +1,172 @@
+---
+- name: Inicializar o desbloquear OpenBao
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Obtener pods OpenBao
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        namespace: openbao
+        kind: Pod
+        label_selectors: [app.kubernetes.io/name=openbao]
+      register: openbao_pods
+
+    - name: Exigir tres pods OpenBao
+      ansible.builtin.assert:
+        that: openbao_pods.resources | length == 3
+
+    - name: Consultar estado OpenBao
+      kubernetes.core.k8s_exec:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        namespace: openbao
+        pod: "{{ openbao_pods.resources[0].metadata.name }}"
+        command: bao status -format=json
+      register: openbao_status
+      failed_when: false
+      changed_when: false
+
+    - name: Interpretar estado OpenBao
+      ansible.builtin.set_fact:
+        openbao_is_initialized: "{{ (openbao_status.stdout | from_json).initialized | default(false) }}"
+
+    - name: Exigir cifrado para una inicialización nueva
+      ansible.builtin.assert:
+        that: lookup('env', 'ANSIBLE_VAULT_PASSWORD_FILE') | length > 0
+        fail_msg: Defina ANSIBLE_VAULT_PASSWORD_FILE para cifrar las claves de OpenBao.
+      when: not openbao_is_initialized
+
+    - name: Inicializar OpenBao
+      kubernetes.core.k8s_exec:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        namespace: openbao
+        pod: "{{ openbao_pods.resources[0].metadata.name }}"
+        command: bao operator init -key-shares=5 -key-threshold=3 -format=json
+      register: openbao_init_command
+      when: not openbao_is_initialized
+      no_log: true
+
+    - name: Guardar material de recuperación temporal
+      ansible.builtin.copy:
+        dest: "{{ kubeconfig_local_path | dirname }}/openbao-init.tmp.json"
+        content: "{{ openbao_init_command.stdout }}"
+        mode: '0600'
+      when: not openbao_is_initialized
+      no_log: true
+
+    - name: Cifrar material de recuperación
+      ansible.builtin.command:
+        argv:
+          - ansible-vault
+          - encrypt
+          - --vault-password-file
+          - "{{ lookup('env', 'ANSIBLE_VAULT_PASSWORD_FILE') }}"
+          - --output
+          - "{{ kubeconfig_local_path | dirname }}/openbao-init.yml"
+          - "{{ kubeconfig_local_path | dirname }}/openbao-init.tmp.json"
+      when:
+        - not openbao_is_initialized
+        - lookup('env', 'ANSIBLE_VAULT_PASSWORD_FILE') | length > 0
+      no_log: true
+
+    - name: Eliminar material temporal
+      ansible.builtin.file:
+        path: "{{ kubeconfig_local_path | dirname }}/openbao-init.tmp.json"
+        state: absent
+      when: not openbao_is_initialized
+
+    - name: Cargar material de recuperación cifrado
+      ansible.builtin.include_vars:
+        file: "{{ kubeconfig_local_path | dirname }}/openbao-init.yml"
+        name: openbao_keys
+      no_log: true
+
+    - name: Desbloquear todos los pods OpenBao
+      kubernetes.core.k8s_exec:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        namespace: openbao
+        pod: "{{ item.0 }}"
+        command: "bao operator unseal {{ item.1 }}"
+      loop: "{{ (openbao_pods.resources | map(attribute='metadata.name') | list) | product(openbao_keys.unseal_keys_b64[0:3]) | list }}"
+      no_log: true
+
+    - name: Configurar autenticación Kubernetes y token limitado de snapshots
+      kubernetes.core.k8s_exec:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        namespace: openbao
+        pod: "{{ openbao_pods.resources[0].metadata.name }}"
+        command: >-
+          /bin/sh -ec "export BAO_ADDR=http://127.0.0.1:8200
+          BAO_TOKEN='{{ openbao_keys.root_token }}';
+          printf 'path \"sys/storage/raft/snapshot\" { capabilities = [\"read\"] }'
+          | bao policy write snapshot -;
+          bao token lookup '{{ openbao_snapshot_token }}' >/dev/null 2>&1
+          || bao token create -id='{{ openbao_snapshot_token }}'
+          -policy=snapshot -orphan -period=24h >/dev/null;
+          bao auth enable kubernetes >/dev/null 2>&1 || true;
+          bao write auth/kubernetes/config
+          kubernetes_host=https://kubernetes.default.svc:443 >/dev/null"
+      register: openbao_config
+      retries: 10
+      delay: 5
+      until: openbao_config.rc == 0
+      no_log: true
+
+    - name: Crear credenciales limitadas para snapshots OpenBao
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata: { name: openbao-snapshot, namespace: openbao }
+          stringData:
+            BAO_TOKEN: "{{ openbao_snapshot_token }}"
+            AWS_ACCESS_KEY_ID: "{{ s3_access_key }}"
+            AWS_SECRET_ACCESS_KEY: "{{ s3_secret_key }}"
+      no_log: true
+
+    - name: Programar snapshots Raft hacia S3
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        state: present
+        definition:
+          apiVersion: batch/v1
+          kind: CronJob
+          metadata: { name: openbao-snapshot, namespace: openbao }
+          spec:
+            schedule: 0 4 * * *
+            concurrencyPolicy: Forbid
+            jobTemplate:
+              spec:
+                template:
+                  spec:
+                    restartPolicy: OnFailure
+                    volumes: [{ name: snapshot, emptyDir: {} }]
+                    initContainers:
+                      - name: snapshot
+                        image: "quay.io/openbao/openbao:{{ openbao_image_version }}"
+                        command: [sh, -ec, 'bao operator raft snapshot save /snapshot/openbao.snap']
+                        env:
+                          - { name: BAO_ADDR, value: 'http://openbao-active.openbao.svc.cluster.local:8200' }
+                          - name: BAO_TOKEN
+                            valueFrom: { secretKeyRef: { name: openbao-snapshot, key: BAO_TOKEN } }
+                        volumeMounts: [{ name: snapshot, mountPath: /snapshot }]
+                    containers:
+                      - name: upload
+                        image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+                        command:
+                          - /bin/sh
+                          - -ec
+                          - >-
+                            mc alias set backup "$S3_ENDPOINT" "$AWS_ACCESS_KEY_ID"
+                            "$AWS_SECRET_ACCESS_KEY" && mc cp /snapshot/openbao.snap
+                            "backup/$S3_BUCKET/openbao/openbao-$(date +%F-%H%M%S).snap"
+                        env:
+                          - { name: S3_ENDPOINT, value: "{{ s3_endpoint }}" }
+                          - { name: S3_BUCKET, value: "{{ s3_buckets.backups }}" }
+                          - name: AWS_ACCESS_KEY_ID
+                            valueFrom: { secretKeyRef: { name: openbao-snapshot, key: AWS_ACCESS_KEY_ID } }
+                          - name: AWS_SECRET_ACCESS_KEY
+                            valueFrom: { secretKeyRef: { name: openbao-snapshot, key: AWS_SECRET_ACCESS_KEY } }
+                        volumeMounts: [{ name: snapshot, mountPath: /snapshot }]

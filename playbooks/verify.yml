@@ -1,0 +1,69 @@
+---
+- name: Verificar hosts y plataforma
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../versions.yml
+  tasks:
+    - name: Obtener nodos
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        api_version: v1
+        kind: Node
+      register: nodes
+
+    - name: Exigir dos nodos Ready
+      ansible.builtin.assert:
+        that:
+          - nodes.resources | length == 2
+        fail_msg: El clúster no contiene los dos nodos esperados.
+
+    - name: Validar condición Ready de cada nodo
+      ansible.builtin.assert:
+        that:
+          - >-
+            item.status.conditions
+            | selectattr('type', 'equalto', 'Ready')
+            | selectattr('status', 'equalto', 'True')
+            | list | length == 1
+        fail_msg: "El nodo {{ item.metadata.name }} no está Ready."
+      loop: "{{ nodes.resources }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Obtener pods no saludables
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_local_path }}"
+        api_version: v1
+        kind: Pod
+      register: pods
+
+    - name: Validar fases de pods
+      ansible.builtin.assert:
+        that:
+          - >-
+            pods.resources
+            | rejectattr('status.phase', 'in', ['Running', 'Succeeded'])
+            | list | length == 0
+        fail_msg: Hay pods fuera de Running/Succeeded.
+
+    - name: Comprobar interfaces HTTPS
+      ansible.builtin.uri:
+        url: "https://{{ item.value }}"
+        method: GET
+        validate_certs: true
+        status_code: [200, 302, 303, 307, 308, 401, 403]
+      loop: "{{ platform_hosts | dict2items }}"
+      when: item.key != 'demo'
+
+    - name: Comprobar pipeline y despliegue demo
+      ansible.builtin.uri:
+        url: "https://{{ platform_hosts.demo }}"
+        method: GET
+        validate_certs: true
+        status_code: 200
+      register: demo_response
+      retries: 30
+      delay: 10
+      until: demo_response.status == 200

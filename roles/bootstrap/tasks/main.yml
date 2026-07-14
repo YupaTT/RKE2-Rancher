@@ -1,0 +1,522 @@
+---
+- name: Comprobar kubeconfig
+  ansible.builtin.stat:
+    path: "{{ kubeconfig_local_path }}"
+  register: kubeconfig_file
+
+- name: Exigir kubeconfig generado por RKE2
+  ansible.builtin.assert:
+    that: kubeconfig_file.stat.exists
+    fail_msg: No existe el kubeconfig; complete primero los plays RKE2.
+
+- name: Agregar repositorios Helm oficiales
+  kubernetes.core.helm_repository:
+    name: "{{ item.name }}"
+    repo_url: "{{ item.url }}"
+    force_update: true
+  loop:
+    - { name: metallb, url: 'https://metallb.github.io/metallb' }
+    - { name: jetstack, url: 'https://charts.jetstack.io' }
+    - { name: nfs-csi, url: 'https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts' }
+    - { name: cnpg, url: 'https://cloudnative-pg.github.io/charts' }
+    - { name: argo, url: 'https://argoproj.github.io/argo-helm' }
+    - { name: gitlab, url: 'https://charts.gitlab.io' }
+    - { name: rancher, url: 'https://releases.rancher.com/server-charts/latest' }
+    - { name: harbor, url: 'https://helm.goharbor.io' }
+    - { name: openbao, url: 'https://openbao.github.io/openbao-helm' }
+    - { name: prometheus-community, url: 'https://prometheus-community.github.io/helm-charts' }
+    - { name: grafana, url: 'https://grafana.github.io/helm-charts' }
+    - { name: vmware-tanzu, url: 'https://vmware-tanzu.github.io/helm-charts' }
+
+- name: Crear namespaces de plataforma
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ item }}"
+        labels:
+          pod-security.kubernetes.io/enforce: baseline
+          pod-security.kubernetes.io/audit: restricted
+          pod-security.kubernetes.io/warn: restricted
+  loop:
+    - metallb-system
+    - cert-manager
+    - database
+    - argocd
+    - gitlab
+    - cattle-system
+    - harbor
+    - openbao
+    - monitoring
+    - logging
+    - velero
+    - cicd
+    - demo-test
+
+- name: Relajar PSA solo en namespaces con controladores privilegiados
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: patched
+    kind: Namespace
+    name: "{{ item }}"
+    definition:
+      metadata:
+        labels:
+          pod-security.kubernetes.io/enforce: privileged
+  loop:
+    - kube-system
+    - metallb-system
+    - cert-manager
+    - cattle-system
+    - monitoring
+    - logging
+    - velero
+    - cicd
+
+- name: Instalar MetalLB
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: metallb
+    chart_ref: metallb/metallb
+    chart_version: "{{ helm_chart_versions.metallb }}"
+    release_namespace: metallb-system
+    wait: true
+    wait_timeout: 10m
+
+- name: Configurar pool L2 de MetalLB
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: metallb.io/v1beta1
+      kind: IPAddressPool
+      metadata: { name: test-pool, namespace: metallb-system }
+      spec:
+        addresses: ["{{ metallb_pool }}"]
+
+- name: Configurar anuncio L2
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: metallb.io/v1beta1
+      kind: L2Advertisement
+      metadata: { name: test-l2, namespace: metallb-system }
+      spec:
+        ipAddressPools: [test-pool]
+
+- name: Instalar cert-manager
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: cert-manager
+    chart_ref: jetstack/cert-manager
+    chart_version: "{{ helm_chart_versions.cert_manager }}"
+    release_namespace: cert-manager
+    values:
+      crds:
+        enabled: true
+    wait: true
+    wait_timeout: 10m
+
+- name: Instalar CSI NFS
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: csi-driver-nfs
+    chart_ref: nfs-csi/csi-driver-nfs
+    chart_version: "{{ helm_chart_versions.nfs_csi }}"
+    release_namespace: kube-system
+    values:
+      controller:
+        replicas: 1
+    wait: true
+    wait_timeout: 10m
+
+- name: Crear StorageClass NFS
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: "{{ nfs_storage_class }}"
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "true"
+      provisioner: nfs.csi.k8s.io
+      parameters:
+        server: "{{ nfs_server }}"
+        share: "{{ nfs_export }}"
+        subDir: "${pvc.metadata.namespace}/${pvc.metadata.name}"
+        mountPermissions: "0770"
+      reclaimPolicy: Retain
+      allowVolumeExpansion: true
+      volumeBindingMode: Immediate
+      mountOptions: [nfsvers=4.1, hard]
+
+- name: Distribuir certificado wildcard
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: wildcard-tls
+        namespace: "{{ item }}"
+      type: kubernetes.io/tls
+      stringData:
+        tls.crt: "{{ tls_crt }}"
+        tls.key: "{{ tls_key }}"
+  loop: [argocd, gitlab, cattle-system, harbor, openbao, monitoring, demo-test]
+  no_log: true
+
+- name: Crear certificado con el nombre esperado por Rancher
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata: { name: tls-rancher-ingress, namespace: cattle-system }
+      type: kubernetes.io/tls
+      stringData: { tls.crt: "{{ tls_crt }}", tls.key: "{{ tls_key }}" }
+  no_log: true
+
+- name: Crear credenciales del inicializador S3
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata: { name: s3-bootstrap, namespace: database }
+      stringData:
+        AWS_ACCESS_KEY_ID: "{{ s3_access_key }}"
+        AWS_SECRET_ACCESS_KEY: "{{ s3_secret_key }}"
+  no_log: true
+
+- name: Crear buckets S3 requeridos
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    wait: true
+    wait_condition: { type: Complete, status: 'True' }
+    wait_timeout: 300
+    definition:
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: "s3-bootstrap-{{ required_buckets | to_json | hash('sha1') | truncate(8, true, '') }}"
+        namespace: database
+      spec:
+        ttlSecondsAfterFinished: 86400
+        template:
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: mc
+                image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+                command:
+                  - /bin/sh
+                  - -ec
+                  - >-
+                    mc alias set target "$S3_ENDPOINT" "$AWS_ACCESS_KEY_ID"
+                    "$AWS_SECRET_ACCESS_KEY";
+                    for bucket in $BUCKETS; do mc mb --ignore-existing "target/$bucket"; done
+                env:
+                  - { name: S3_ENDPOINT, value: "{{ s3_endpoint }}" }
+                  - { name: BUCKETS, value: "{{ required_buckets | join(' ') }}" }
+                  - name: AWS_ACCESS_KEY_ID
+                    valueFrom: { secretKeyRef: { name: s3-bootstrap, key: AWS_ACCESS_KEY_ID } }
+                  - name: AWS_SECRET_ACCESS_KEY
+                    valueFrom: { secretKeyRef: { name: s3-bootstrap, key: AWS_SECRET_ACCESS_KEY } }
+  vars:
+    required_buckets:
+      - "{{ s3_buckets.gitlab }}-artifacts"
+      - "{{ s3_buckets.gitlab }}-lfs"
+      - "{{ s3_buckets.gitlab }}-uploads"
+      - "{{ s3_buckets.gitlab }}-packages"
+      - "{{ s3_buckets.gitlab }}-terraform"
+      - "{{ s3_buckets.gitlab }}-ci-secure-files"
+      - "{{ s3_buckets.gitlab }}-dependency-proxy"
+      - "{{ s3_buckets.gitlab }}-tmp"
+      - "{{ s3_buckets.harbor }}"
+      - "{{ s3_buckets.loki }}"
+      - "{{ s3_buckets.velero }}"
+      - "{{ s3_buckets.backups }}"
+
+- name: Instalar operador CloudNativePG
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: cloudnative-pg
+    chart_ref: cnpg/cloudnative-pg
+    chart_version: "{{ helm_chart_versions.cloudnative_pg }}"
+    release_namespace: database
+    wait: true
+    wait_timeout: 10m
+
+- name: Crear secretos PostgreSQL
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata: { name: "{{ item.name }}-db-app", namespace: database }
+      type: kubernetes.io/basic-auth
+      stringData:
+        username: "{{ item.name }}"
+        password: "{{ item.password }}"
+  loop:
+    - { name: gitlab, password: "{{ gitlab_db_password }}" }
+    - { name: harbor, password: "{{ harbor_db_password }}" }
+  no_log: true
+
+- name: Crear clústeres PostgreSQL
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      metadata: { name: "{{ item }}-postgresql", namespace: database }
+      spec:
+        instances: 2
+        imageName: ghcr.io/cloudnative-pg/postgresql:17
+        primaryUpdateStrategy: unsupervised
+        bootstrap:
+          initdb:
+            database: "{{ item }}"
+            owner: "{{ item }}"
+            secret: { name: "{{ item }}-db-app" }
+        storage:
+          storageClass: "{{ nfs_storage_class }}"
+          size: "{{ postgres_storage_size }}"
+        backup:
+          barmanObjectStore:
+            destinationPath: "{{ s3_endpoint }}/{{ s3_buckets.backups }}/postgres/{{ item }}"
+            endpointURL: "{{ s3_endpoint }}"
+            s3Credentials:
+              accessKeyId: { name: s3-backup-credentials, key: ACCESS_KEY_ID }
+              secretAccessKey: { name: s3-backup-credentials, key: ACCESS_SECRET_KEY }
+            wal:
+              compression: gzip
+  loop: [gitlab, harbor]
+
+- name: Crear credenciales S3 para backups PostgreSQL
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata: { name: s3-backup-credentials, namespace: database }
+      stringData:
+        ACCESS_KEY_ID: "{{ s3_access_key }}"
+        ACCESS_SECRET_KEY: "{{ s3_secret_key }}"
+  no_log: true
+
+- name: Crear servicios Redis independientes
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata: { name: "{{ item.name }}-redis", namespace: database }
+      stringData: { password: "{{ item.password }}" }
+  loop:
+    - { name: gitlab, password: "{{ gitlab_redis_password }}" }
+    - { name: harbor, password: "{{ harbor_redis_password }}" }
+  no_log: true
+
+- name: Desplegar Redis
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata: { name: "{{ item }}-redis", namespace: database }
+      spec:
+        serviceName: "{{ item }}-redis"
+        replicas: 1
+        selector: { matchLabels: { app: "{{ item }}-redis" } }
+        template:
+          metadata: { labels: { app: "{{ item }}-redis" } }
+          spec:
+            securityContext: { runAsNonRoot: true, fsGroup: 999 }
+            containers:
+              - name: redis
+                image: redis:7.2.10-alpine
+                args: [redis-server, --appendonly, 'yes', --requirepass, "$(REDIS_PASSWORD)"]
+                env:
+                  - name: REDIS_PASSWORD
+                    valueFrom: { secretKeyRef: { name: "{{ item }}-redis", key: password } }
+                ports: [{ name: redis, containerPort: 6379 }]
+                resources:
+                  requests: { cpu: 100m, memory: 256Mi }
+                  limits: { cpu: '1', memory: 1Gi }
+                volumeMounts: [{ name: data, mountPath: /data }]
+                readinessProbe:
+                  exec: { command: [sh, -c, 'redis-cli -a "$REDIS_PASSWORD" ping'] }
+                  initialDelaySeconds: 5
+                  periodSeconds: 10
+        volumeClaimTemplates:
+          - metadata: { name: data }
+            spec:
+              accessModes: [ReadWriteOnce]
+              storageClassName: "{{ nfs_storage_class }}"
+              resources: { requests: { storage: "{{ redis_storage_size }}" } }
+  loop: [gitlab, harbor]
+
+- name: Publicar Redis dentro del clúster
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Service
+      metadata: { name: "{{ item }}-redis", namespace: database }
+      spec:
+        selector: { app: "{{ item }}-redis" }
+        ports: [{ name: redis, port: 6379, targetPort: redis }]
+  loop: [gitlab, harbor]
+
+- name: Instalar Argo CD
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: argocd
+    chart_ref: argo/argo-cd
+    chart_version: "{{ helm_chart_versions.argocd }}"
+    release_namespace: argocd
+    values:
+      global:
+        domain: "{{ platform_hosts.argocd }}"
+      configs:
+        params:
+          server.insecure: true
+      server:
+        ingress:
+          enabled: true
+          ingressClassName: nginx
+          hostname: "{{ platform_hosts.argocd }}"
+          tls: true
+          extraTls:
+            - hosts: ["{{ platform_hosts.argocd }}"]
+              secretName: wildcard-tls
+    wait: true
+    wait_timeout: 15m
+
+- name: Crear secretos GitLab
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition: "{{ item }}"
+  loop:
+    - apiVersion: v1
+      kind: Secret
+      metadata: { name: gitlab-initial-root-password, namespace: gitlab }
+      stringData: { password: "{{ gitlab_root_password }}" }
+    - apiVersion: v1
+      kind: Secret
+      metadata: { name: gitlab-db-app, namespace: gitlab }
+      type: kubernetes.io/basic-auth
+      stringData: { username: gitlab, password: "{{ gitlab_db_password }}" }
+    - apiVersion: v1
+      kind: Secret
+      metadata: { name: gitlab-redis-password, namespace: gitlab }
+      stringData: { password: "{{ gitlab_redis_password }}" }
+    - apiVersion: v1
+      kind: Secret
+      metadata: { name: gitlab-object-storage, namespace: gitlab }
+      stringData:
+        connection: |
+          provider: AWS
+          region: {{ s3_region }}
+          aws_access_key_id: {{ s3_access_key }}
+          aws_secret_access_key: {{ s3_secret_key }}
+          endpoint: {{ s3_endpoint }}
+          path_style: true
+  no_log: true
+
+- name: Instalar GitLab CE
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: gitlab
+    chart_ref: gitlab/gitlab
+    chart_version: "{{ helm_chart_versions.gitlab }}"
+    release_namespace: gitlab
+    values:
+      global:
+        edition: ce
+        hosts:
+          domain: "{{ base_domain }}"
+          https: true
+          gitlab: { name: "{{ platform_hosts.gitlab }}" }
+        ingress:
+          enabled: true
+          class: nginx
+          configureCertmanager: false
+          tls:
+            enabled: true
+            secretName: wildcard-tls
+        initialRootPassword: { secret: gitlab-initial-root-password, key: password }
+        psql:
+          host: gitlab-postgresql-rw.database.svc.cluster.local
+          port: 5432
+          database: gitlab
+          username: gitlab
+          password: { useSecret: true, secret: gitlab-db-app, key: password }
+        redis:
+          host: gitlab-redis.database.svc.cluster.local
+          port: 6379
+          auth: { enabled: true, secret: gitlab-redis-password, key: password }
+        minio: { enabled: false }
+        appConfig:
+          object_store:
+            enabled: true
+            proxy_download: true
+            connection: { secret: gitlab-object-storage, key: connection }
+          artifacts: { bucket: "{{ s3_buckets.gitlab }}-artifacts" }
+          lfs: { bucket: "{{ s3_buckets.gitlab }}-lfs" }
+          uploads: { bucket: "{{ s3_buckets.gitlab }}-uploads" }
+          packages: { bucket: "{{ s3_buckets.gitlab }}-packages" }
+          terraformState: { bucket: "{{ s3_buckets.gitlab }}-terraform" }
+          ciSecureFiles: { bucket: "{{ s3_buckets.gitlab }}-ci-secure-files" }
+          dependencyProxy: { bucket: "{{ s3_buckets.gitlab }}-dependency-proxy" }
+          backups: { bucket: "{{ s3_buckets.backups }}", tmpBucket: "{{ s3_buckets.gitlab }}-tmp" }
+      certmanager: { install: false }
+      nginx-ingress: { enabled: false }
+      postgresql: { install: false }
+      redis: { install: false }
+      prometheus: { install: false }
+      registry: { enabled: false }
+      gitlab-runner:
+        install: true
+        rbac: { create: true }
+        runners:
+          tags: kubernetes-test
+          config: |
+            [[runners]]
+              [runners.kubernetes]
+                image = "ubuntu:24.04"
+                privileged = false
+      gitlab:
+        gitaly:
+          persistence:
+            storageClass: "{{ nfs_storage_class }}"
+            size: "{{ gitlab_gitaly_storage_size }}"
+        toolbox:
+          backups:
+            cron:
+              enabled: true
+              schedule: 0 3 * * *
+            objectStorage:
+              config: { secret: gitlab-object-storage, key: connection }
+    wait: true
+    wait_timeout: 30m
+  no_log: true

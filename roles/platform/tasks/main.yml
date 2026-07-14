@@ -1,0 +1,319 @@
+---
+- name: Instalar Rancher
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: rancher
+    chart_ref: rancher/rancher
+    chart_version: "{{ helm_chart_versions.rancher }}"
+    release_namespace: cattle-system
+    values:
+      hostname: "{{ platform_hosts.rancher }}"
+      replicas: 1
+      bootstrapPassword: "{{ rancher_bootstrap_password }}"
+      ingress:
+        ingressClassName: nginx
+        tls:
+          source: secret
+    wait: true
+    wait_timeout: 20m
+  no_log: true
+
+- name: Instalar Harbor
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: harbor
+    chart_ref: harbor/harbor
+    chart_version: "{{ helm_chart_versions.harbor }}"
+    release_namespace: harbor
+    values:
+      externalURL: "https://{{ platform_hosts.harbor }}"
+      harborAdminPassword: "{{ harbor_admin_password }}"
+      expose:
+        type: ingress
+        tls:
+          enabled: true
+          certSource: secret
+          secret: { secretName: wildcard-tls }
+        ingress:
+          className: nginx
+          hosts: { core: "{{ platform_hosts.harbor }}" }
+      persistence:
+        enabled: true
+        imageChartStorage:
+          disableredirect: true
+          type: s3
+          s3:
+            region: "{{ s3_region }}"
+            bucket: "{{ s3_buckets.harbor }}"
+            accesskey: "{{ s3_access_key }}"
+            secretkey: "{{ s3_secret_key }}"
+            regionendpoint: "{{ s3_endpoint }}"
+            secure: true
+            v4auth: true
+      database:
+        type: external
+        external:
+          host: harbor-postgresql-rw.database.svc.cluster.local
+          port: '5432'
+          username: harbor
+          password: "{{ harbor_db_password }}"
+          coreDatabase: harbor
+          sslmode: disable
+      redis:
+        type: external
+        external:
+          addr: harbor-redis.database.svc.cluster.local:6379
+          password: "{{ harbor_redis_password }}"
+      portal: { replicas: 1 }
+      core: { replicas: 1 }
+      jobservice: { replicas: 1 }
+      registry: { replicas: 1 }
+    wait: true
+    wait_timeout: 20m
+  no_log: true
+
+- name: Instalar OpenBao con Raft
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: openbao
+    chart_ref: openbao/openbao
+    chart_version: "{{ helm_chart_versions.openbao }}"
+    release_namespace: openbao
+    values:
+      ui: { enabled: true }
+      injector: { enabled: true }
+      server:
+        standalone: { enabled: false }
+        ingress:
+          enabled: true
+          ingressClassName: nginx
+          hosts:
+            - host: "{{ platform_hosts.openbao }}"
+              paths: []
+          tls:
+            - secretName: wildcard-tls
+              hosts: ["{{ platform_hosts.openbao }}"]
+        dataStorage:
+          enabled: true
+          storageClass: "{{ nfs_storage_class }}"
+          size: "{{ openbao_storage_size }}"
+        ha:
+          enabled: true
+          replicas: 3
+          raft:
+            enabled: true
+            setNodeId: true
+            config: |
+              ui = true
+              listener "tcp" {
+                tls_disable = 1
+                address = "[::]:8200"
+                cluster_address = "[::]:8201"
+              }
+              storage "raft" {
+                path = "/openbao/data"
+                retry_join { leader_api_addr = "http://openbao-0.openbao-internal:8200" }
+                retry_join { leader_api_addr = "http://openbao-1.openbao-internal:8200" }
+                retry_join { leader_api_addr = "http://openbao-2.openbao-internal:8200" }
+              }
+              service_registration "kubernetes" {}
+    wait: false
+
+- name: Instalar métricas, alertas y Grafana
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: monitoring
+    chart_ref: prometheus-community/kube-prometheus-stack
+    chart_version: "{{ helm_chart_versions.kube_prometheus_stack }}"
+    release_namespace: monitoring
+    values:
+      grafana:
+        adminPassword: "{{ grafana_admin_password }}"
+        ingress:
+          enabled: true
+          ingressClassName: nginx
+          hosts: ["{{ platform_hosts.grafana }}"]
+          tls:
+            - secretName: wildcard-tls
+              hosts: ["{{ platform_hosts.grafana }}"]
+        persistence:
+          enabled: true
+          storageClassName: "{{ nfs_storage_class }}"
+          size: 10Gi
+      prometheus:
+        prometheusSpec:
+          replicas: 1
+          retention: 15d
+          storageSpec:
+            volumeClaimTemplate:
+              spec:
+                storageClassName: "{{ nfs_storage_class }}"
+                accessModes: [ReadWriteOnce]
+                resources: { requests: { storage: "{{ monitoring_storage_size }}" } }
+      alertmanager:
+        alertmanagerSpec: { replicas: 1 }
+    wait: true
+    wait_timeout: 20m
+  no_log: true
+
+- name: Instalar Loki
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: loki
+    chart_ref: grafana/loki
+    chart_version: "{{ helm_chart_versions.loki }}"
+    release_namespace: logging
+    values:
+      deploymentMode: SingleBinary
+      loki:
+        auth_enabled: false
+        commonConfig: { replication_factor: 1 }
+        schemaConfig:
+          configs:
+            - from: '2024-04-01'
+              store: tsdb
+              object_store: s3
+              schema: v13
+              index: { prefix: loki_index_, period: 24h }
+        storage:
+          type: s3
+          bucketNames:
+            chunks: "{{ s3_buckets.loki }}"
+            ruler: "{{ s3_buckets.loki }}"
+            admin: "{{ s3_buckets.loki }}"
+          s3:
+            endpoint: "{{ s3_endpoint }}"
+            region: "{{ s3_region }}"
+            accessKeyId: "{{ s3_access_key }}"
+            secretAccessKey: "{{ s3_secret_key }}"
+            s3ForcePathStyle: true
+            insecure: false
+      singleBinary:
+        replicas: 1
+        persistence:
+          enabled: true
+          storageClass: "{{ nfs_storage_class }}"
+          size: "{{ loki_storage_size }}"
+      backend: { replicas: 0 }
+      read: { replicas: 0 }
+      write: { replicas: 0 }
+      minio: { enabled: false }
+    wait: true
+    wait_timeout: 15m
+  no_log: true
+
+- name: Instalar recolector Grafana Alloy
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: alloy
+    chart_ref: grafana/alloy
+    chart_version: "{{ helm_chart_versions.alloy }}"
+    release_namespace: logging
+    values:
+      controller: { type: daemonset }
+      alloy:
+        configMap:
+          content: |
+            discovery.kubernetes "pods" { role = "pod" }
+            discovery.relabel "pods" {
+              targets = discovery.kubernetes.pods.targets
+              rule {
+                source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_name"]
+                target_label = "job"
+                separator = "/"
+              }
+            }
+            loki.source.kubernetes "pods" {
+              targets    = discovery.relabel.pods.output
+              forward_to = [loki.write.default.receiver]
+            }
+            loki.write "default" {
+              endpoint { url = "http://loki-gateway.logging.svc.cluster.local/loki/api/v1/push" }
+            }
+    wait: true
+    wait_timeout: 10m
+
+- name: Instalar Velero
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    name: velero
+    chart_ref: vmware-tanzu/velero
+    chart_version: "{{ helm_chart_versions.velero }}"
+    release_namespace: velero
+    values:
+      initContainers:
+        - name: velero-plugin-for-aws
+          image: velero/velero-plugin-for-aws:v1.12.0
+          volumeMounts: [{ mountPath: /target, name: plugins }]
+      credentials:
+        useSecret: true
+        secretContents:
+          cloud: |
+            [default]
+            aws_access_key_id={{ s3_access_key }}
+            aws_secret_access_key={{ s3_secret_key }}
+      configuration:
+        backupStorageLocation:
+          - name: default
+            provider: aws
+            bucket: "{{ s3_buckets.velero }}"
+            config:
+              region: "{{ s3_region }}"
+              s3Url: "{{ s3_endpoint }}"
+              s3ForcePathStyle: 'true'
+        volumeSnapshotLocation: []
+      deployNodeAgent: true
+      schedules:
+        nightly:
+          disabled: false
+          schedule: 0 2 * * *
+          template:
+            ttl: 336h
+            defaultVolumesToFsBackup: true
+    wait: true
+    wait_timeout: 15m
+  no_log: true
+
+- name: Crear NetworkPolicy del namespace demo
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: default-deny-ingress, namespace: demo-test }
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+
+- name: Permitir Ingress hacia el demo
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata: { name: allow-ingress-controller, namespace: demo-test }
+      spec:
+        podSelector: { matchLabels: { app: demo-app } }
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels: { kubernetes.io/metadata.name: kube-system }
+            ports: [{ protocol: TCP, port: 8080 }]
+
+- name: Programar backups PostgreSQL
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_local_path }}"
+    state: present
+    definition:
+      apiVersion: postgresql.cnpg.io/v1
+      kind: ScheduledBackup
+      metadata: { name: "{{ item }}-nightly", namespace: database }
+      spec:
+        schedule: 0 0 1 * * *
+        backupOwnerReference: self
+        cluster: { name: "{{ item }}-postgresql" }
+        method: barmanObjectStore
+  loop: [gitlab, harbor]
