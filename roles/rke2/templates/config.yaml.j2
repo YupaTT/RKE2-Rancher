@@ -1,0 +1,27 @@
+token: {{ rke2_token | to_json }}
+node-ip: {{ node_ip }}
+{% if inventory_hostname in groups['rke2_server'] %}
+{% if inventory_hostname != groups['rke2_server'][0] %}
+server: https://{{ api_vip }}:9345
+{% endif %}
+tls-san:
+  - {{ api_vip }}
+  - {{ api_fqdn }}
+write-kubeconfig-mode: "0600"
+cni: canal
+cluster-cidr: {{ pod_cidr }}
+service-cidr: {{ service_cidr }}
+cluster-dns: {{ cluster_dns }}
+secrets-encryption: true
+profile: cis
+etcd-snapshot-schedule-cron: "0 */6 * * *"
+etcd-snapshot-retention: 14
+etcd-s3: true
+etcd-s3-endpoint: {{ s3_endpoint | regex_replace('^https?://', '') | to_json }}
+etcd-s3-region: {{ s3_region | to_json }}
+etcd-s3-bucket: {{ s3_buckets.backups | to_json }}
+etcd-s3-access-key: {{ s3_access_key | to_json }}
+etcd-s3-secret-key: {{ s3_secret_key | to_json }}
+{% else %}
+server: https://{{ api_vip }}:9345
+{% endif %}

@@ -1,0 +1,138 @@
+---
+- name: Validar Ubuntu y capacidad mínima
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == 'Ubuntu'
+      - ansible_distribution_version is version('24.04', '>=')
+      - ansible_processor_vcpus | int >= 16
+      - ansible_memtotal_mb | int >= 60000
+      - ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | first | int > 200000000000
+    fail_msg: Cada host requiere Ubuntu 24.04, 16 vCPU, 64 GB RAM y 200 GB libres.
+
+- name: Validar variables públicas
+  ansible.builtin.assert:
+    that:
+      - base_domain != 'test.example.com'
+      - api_vip != '192.0.2.20'
+      - metallb_pool != '192.0.2.30-192.0.2.39'
+      - nfs_server != '192.0.2.40'
+      - s3_endpoint != 'https://s3.test.example.com'
+      - platform_hosts.values() | select('search', 'example.com') | list | length == 0
+    fail_msg: Reemplace todos los valores de documentación en group_vars/all.yml.
+  run_once: true
+
+- name: Validar secretos obligatorios
+  ansible.builtin.assert:
+    that:
+      - lookup('vars', item, default='CHANGE_ME') not in ['', 'CHANGE_ME']
+  loop:
+    - rke2_token
+    - tls_crt
+    - tls_key
+    - s3_access_key
+    - s3_secret_key
+    - gitlab_root_password
+    - gitlab_api_token
+    - gitlab_db_password
+    - gitlab_redis_password
+    - rancher_bootstrap_password
+    - harbor_admin_password
+    - harbor_robot_secret
+    - harbor_db_password
+    - harbor_redis_password
+    - openbao_snapshot_token
+    - grafana_admin_password
+  no_log: true
+  run_once: true
+
+- name: Validar formato mínimo de secretos
+  ansible.builtin.assert:
+    that:
+      - rke2_token | length >= 32
+      - gitlab_api_token | length >= 20
+      - harbor_robot_secret | length >= 16
+      - openbao_snapshot_token | length >= 24
+      - "'BEGIN CERTIFICATE' in tls_crt"
+      - "'BEGIN' in tls_key and 'PRIVATE KEY' in tls_key"
+    fail_msg: Tokens y material TLS no cumplen el formato mínimo.
+  no_log: true
+  run_once: true
+
+- name: Instalar dependencias del host
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - jq
+      - nfs-common
+      - open-iscsi
+      - python3-kubernetes
+      - socat
+    state: present
+    update_cache: true
+
+- name: Desactivar swap activa
+  ansible.builtin.command: swapoff -a
+  when: ansible_swaptotal_mb | int > 0
+  changed_when: true
+
+- name: Desactivar swap en fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^(?!#)(.*\s+swap\s+.*)$'
+    replace: '# \1'
+
+- name: Configurar módulos del kernel
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/rke2.conf
+    mode: '0644'
+    content: |
+      br_netfilter
+      overlay
+
+- name: Cargar módulos del kernel
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: [br_netfilter, overlay]
+
+- name: Configurar sysctl para Kubernetes
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_set: true
+    reload: true
+  loop:
+    - { key: net.bridge.bridge-nf-call-iptables, value: '1' }
+    - { key: net.bridge.bridge-nf-call-ip6tables, value: '1' }
+    - { key: net.ipv4.ip_forward, value: '1' }
+    - { key: vm.swappiness, value: '0' }
+
+- name: Crear punto temporal de prueba NFS
+  ansible.builtin.file:
+    path: /mnt/ansible-nfs-check
+    state: directory
+    mode: '0700'
+  changed_when: false
+
+- name: Comprobar montaje NFSv4 desde cada nodo
+  ansible.posix.mount:
+    path: /mnt/ansible-nfs-check
+    src: "{{ nfs_server }}:{{ nfs_export }}"
+    fstype: nfs4
+    opts: ro,hard
+    state: ephemeral
+  changed_when: false
+
+- name: Desmontar prueba NFS
+  ansible.posix.mount:
+    path: /mnt/ansible-nfs-check
+    state: unmounted
+  changed_when: false
+
+- name: Eliminar punto temporal NFS
+  ansible.builtin.file:
+    path: /mnt/ansible-nfs-check
+    state: absent
+  changed_when: false

@@ -1,0 +1,141 @@
+---
+- name: Crear configuración RKE2
+  ansible.builtin.file:
+    path: /etc/rancher/rke2
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Escribir configuración RKE2
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: /etc/rancher/rke2/config.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: true
+  notify: Reiniciar RKE2
+
+- name: Crear directorio de manifiestos del servidor
+  ansible.builtin.file:
+    path: /var/lib/rancher/rke2/server/manifests
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+  when: inventory_hostname in groups['rke2_server']
+
+- name: Configurar ingress incluido en RKE2
+  ansible.builtin.template:
+    src: ingress-config.yaml.j2
+    dest: /var/lib/rancher/rke2/server/manifests/rke2-ingress-nginx-config.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  when: inventory_hostname in groups['rke2_server']
+
+- name: Descargar instalador oficial RKE2
+  ansible.builtin.get_url:
+    url: https://get.rke2.io
+    dest: /usr/local/src/install-rke2.sh
+    mode: '0755'
+
+- name: Instalar binarios RKE2 fijados
+  ansible.builtin.command: /usr/local/src/install-rke2.sh
+  environment:
+    INSTALL_RKE2_VERSION: "{{ rke2_version }}"
+    INSTALL_RKE2_TYPE: "{{ 'server' if inventory_hostname in groups['rke2_server'] else 'agent' }}"
+  args:
+    creates: "/usr/local/lib/systemd/system/rke2-{{ 'server' if inventory_hostname in groups['rke2_server'] else 'agent' }}.service"
+
+- name: Detectar firewall UFW
+  ansible.builtin.command: ufw status
+  register: ufw_status
+  changed_when: false
+  failed_when: false
+
+- name: Permitir tráfico interno RKE2 cuando UFW está activo
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ cluster_node_cidr }}"
+    port: "{{ item.port }}"
+    proto: "{{ item.proto }}"
+  loop:
+    - { port: '2379:2380', proto: tcp }
+    - { port: '6443', proto: tcp }
+    - { port: '9345', proto: tcp }
+    - { port: '10250', proto: tcp }
+    - { port: '8472', proto: udp }
+  when: "'Status: active' in ufw_status.stdout"
+
+- name: Permitir interfaces y API desde la red administrativa
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ admin_cidr }}"
+    port: "{{ item }}"
+    proto: tcp
+  loop: ['80', '443', '6443']
+  when: "'Status: active' in ufw_status.stdout"
+
+- name: Iniciar servicio RKE2
+  ansible.builtin.systemd_service:
+    name: "rke2-{{ 'server' if inventory_hostname in groups['rke2_server'] else 'agent' }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Esperar API en el primer servidor
+  ansible.builtin.command: /var/lib/rancher/rke2/bin/kubectl get --raw=/readyz
+  environment:
+    KUBECONFIG: /etc/rancher/rke2/rke2.yaml
+  register: api_ready
+  retries: 30
+  delay: 10
+  until: api_ready.rc == 0
+  changed_when: false
+  when: inventory_hostname in groups['rke2_server']
+
+- name: Instalar kube-vip
+  ansible.builtin.template:
+    src: kube-vip.yaml.j2
+    dest: /var/lib/rancher/rke2/server/manifests/kube-vip.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  when: inventory_hostname in groups['rke2_server']
+
+- name: Esperar la VIP de la API
+  ansible.builtin.wait_for:
+    host: "{{ api_vip }}"
+    port: 6443
+    timeout: 180
+  when: inventory_hostname in groups['rke2_server']
+
+- name: Crear directorio local de artefactos
+  ansible.builtin.file:
+    path: "{{ kubeconfig_local_path | dirname }}"
+    state: directory
+    mode: '0700'
+  delegate_to: localhost
+  become: false
+  run_once: true
+  when: inventory_hostname in groups['rke2_server']
+
+- name: Descargar kubeconfig administrativo
+  ansible.builtin.fetch:
+    src: /etc/rancher/rke2/rke2.yaml
+    dest: "{{ kubeconfig_local_path }}"
+    flat: true
+  run_once: true
+  when: inventory_hostname in groups['rke2_server']
+
+- name: Apuntar kubeconfig a la VIP
+  ansible.builtin.replace:
+    path: "{{ kubeconfig_local_path }}"
+    regexp: 'https://127\.0\.0\.1:6443'
+    replace: "https://{{ api_fqdn }}:6443"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  when: inventory_hostname in groups['rke2_server']
